@@ -2,6 +2,7 @@
 'require view';
 'require rpc';
 'require ui';
+'require dom';
 'require poll';
 
 var callConfig = rpc.declare({
@@ -47,6 +48,8 @@ var callSpeedtest = rpc.declare({
 var isReadonlyView = !L.hasViewPermission() || null;
 
 return view.extend({
+	savedContent: '',
+
 	load: function() {
 		return Promise.all([
 			callConfig(),
@@ -119,24 +122,39 @@ return view.extend({
 		return err.message || err.toString();
 	},
 
+	setGroupBusy: function(group, busy) {
+		var nodes = document.querySelectorAll('[data-sb-group="' + group + '"]');
+
+		for (var i = 0; i < nodes.length; i++) {
+			var readonlyLocked = !!isReadonlyView && nodes[i].getAttribute('data-sb-write') === '1';
+			nodes[i].disabled = busy || readonlyLocked;
+		}
+	},
+
 	updateStatus: function(status) {
 		var node = document.getElementById('sb-status');
 
-		if (!node)
-			return;
-
-		node.innerHTML = '';
-
-		var fields = this.renderStatusFields(status);
-		for (var i = 0; i < fields.length; i++)
-			node.appendChild(fields[i]);
+		if (node)
+			dom.content(node, this.renderStatusFields(status));
 	},
 
 	refreshStatus: function() {
 		return callStatus().then(L.bind(this.updateStatus, this));
 	},
 
+	handleRefresh: function() {
+		this.setGroupBusy('service', true);
+
+		return this.refreshStatus().catch(function(err) {
+			ui.addNotification(null, E('p', err.message || err), 'danger');
+		}).finally(L.bind(function() {
+			this.setGroupBusy('service', false);
+		}, this));
+	},
+
 	handleService: function(action) {
+		this.setGroupBusy('service', true);
+
 		return callService(action).then(L.bind(function(res) {
 			if (!res.ok)
 				ui.addNotification(null, E('p', res.output || _('Command failed.')), 'danger');
@@ -146,22 +164,41 @@ return view.extend({
 			this.updateStatus(res.status);
 		}, this)).catch(function(err) {
 			ui.addNotification(null, E('p', err.message || err), 'danger');
-		});
+		}).finally(L.bind(function() {
+			this.setGroupBusy('service', false);
+		}, this));
 	},
 
 	handleReloadConfig: function() {
+		var editor = document.getElementById('sb-config');
+
+		if (editor && editor.value !== this.savedContent) {
+			if (!window.confirm(_('Discard unsaved changes and reload configuration from disk?')))
+				return;
+		}
+
+		this.setGroupBusy('config', true);
+
 		return callConfig().then(L.bind(function(cfg) {
-			document.getElementById('sb-config').value = cfg.content || '';
+			var content = cfg.content || '';
+
+			if (editor)
+				editor.value = content;
+
+			this.savedContent = content;
 			this.clearResult('sb-config-result');
 			ui.addNotification(null, E('p', _('Configuration reloaded from disk.')), 'info');
 		}, this)).catch(L.bind(function(err) {
 			this.setResult('sb-config-result', this.formatError(err), 'error');
+		}, this)).finally(L.bind(function() {
+			this.setGroupBusy('config', false);
 		}, this));
 	},
 
 	handleValidate: function() {
 		var content = document.getElementById('sb-config').value || '';
 
+		this.setGroupBusy('config', true);
 		this.setResult('sb-config-result', _('Validating...'), 'notice');
 
 		return callValidate(content).then(L.bind(function(res) {
@@ -171,21 +208,26 @@ return view.extend({
 			ui.addNotification(null, E('pre', { 'style': 'white-space:pre-wrap' }, message), res.valid ? 'info' : 'danger');
 		}, this)).catch(L.bind(function(err) {
 			this.setResult('sb-config-result', this.formatError(err), 'error');
+		}, this)).finally(L.bind(function() {
+			this.setGroupBusy('config', false);
 		}, this));
 	},
 
 	handleConfigSave: function(restart) {
 		var content = document.getElementById('sb-config').value || '';
 
+		this.setGroupBusy('config', true);
+
 		return callSave(content).then(L.bind(function(res) {
 			if (!res.ok) {
-				var message = res.validation ? res.validation.message : _('Save failed.');
+				var message = res.error || (res.validation ? res.validation.message : _('Save failed.'));
 
 				this.setResult('sb-config-result', message, 'error');
 				ui.addNotification(null, E('pre', { 'style': 'white-space:pre-wrap' }, message), 'danger');
 				return;
 			}
 
+			this.savedContent = content;
 			this.setResult('sb-config-result', res.validation ? res.validation.message : _('Configuration saved.'), 'success');
 			ui.addNotification(null, E('p', _('Configuration saved.')), 'info');
 
@@ -193,6 +235,8 @@ return view.extend({
 				return this.handleService('restart');
 		}, this)).catch(L.bind(function(err) {
 			this.setResult('sb-config-result', this.formatError(err), 'error');
+		}, this)).finally(L.bind(function() {
+			this.setGroupBusy('config', false);
 		}, this));
 	},
 
@@ -202,19 +246,25 @@ return view.extend({
 		if (!cell)
 			return;
 
-		cell.innerHTML = '';
-
 		if (!result || !result.ok) {
-			cell.appendChild(E('span', { 'class': 'label warning' }, _('Failed')));
+			var failed = [ E('span', { 'class': 'label warning' }, _('Failed')) ];
+
 			if (result && result.output)
-				cell.appendChild(E('pre', { 'style': 'white-space:pre-wrap; margin-top:.5em' }, result.output));
+				failed.push(E('pre', { 'style': 'white-space:pre-wrap; margin-top:.5em' }, result.output));
+
+			dom.content(cell, failed);
 			return;
 		}
 
-		cell.appendChild(E('span', { 'class': 'label notice' }, _('%sms').format(result.latency_ms)));
-		cell.appendChild(E('span', {}, ' HTTP %s'.format(result.http_code || '-')));
+		var items = [
+			E('span', { 'class': 'label notice' }, _('%sms').format(result.latency_ms)),
+			E('span', {}, ' HTTP %s'.format(result.http_code || '-'))
+		];
+
 		if (result.remote_ip)
-			cell.appendChild(E('span', {}, ' %s'.format(result.remote_ip)));
+			items.push(E('span', {}, ' %s'.format(result.remote_ip)));
+
+		dom.content(cell, items);
 	},
 
 	handleSpeedtest: function(target, ev) {
@@ -223,10 +273,8 @@ return view.extend({
 
 		btn.disabled = true;
 
-		if (cell) {
-			cell.innerHTML = '';
-			cell.appendChild(E('span', { 'class': 'spinning' }, _('Testing...')));
-		}
+		if (cell)
+			dom.content(cell, E('span', { 'class': 'spinning' }, _('Testing...')));
 
 		return callSpeedtest(target).then(L.bind(function(res) {
 			this.setSpeedResult(target, res);
@@ -244,6 +292,7 @@ return view.extend({
 			E('td', { 'class': 'td left', 'id': 'sb-speed-' + target }, '-'),
 			E('td', { 'class': 'td right' }, E('button', {
 				'class': 'btn cbi-button-action',
+				'type': 'button',
 				'click': ui.createHandlerFn(this, 'handleSpeedtest', target)
 			}, _('Test')))
 		]);
@@ -252,19 +301,22 @@ return view.extend({
 	render: function(data) {
 		var cfg = data[0] || {};
 		var status = data[1] || {};
+
+		this.savedContent = cfg.content || '';
+
 		var viewNode = E('div', { 'class': 'cbi-map' }, [
 			E('h2', _('sing-box')),
 			E('div', { 'class': 'cbi-section', 'id': 'sb-status' }, this.renderStatusFields(status)),
 			E('div', { 'class': 'cbi-section' }, [
 				E('h3', _('Service control')),
 				E('div', { 'class': 'cbi-page-actions' }, [
-					E('button', { 'class': 'btn cbi-button-positive', 'type': 'button', 'click': ui.createHandlerFn(this, 'handleService', 'start'), 'disabled': isReadonlyView }, _('Start')),
+					E('button', { 'class': 'btn cbi-button-positive', 'type': 'button', 'data-sb-group': 'service', 'data-sb-write': '1', 'click': ui.createHandlerFn(this, 'handleService', 'start'), 'disabled': isReadonlyView }, _('Start')),
 					' ',
-					E('button', { 'class': 'btn cbi-button-negative', 'type': 'button', 'click': ui.createHandlerFn(this, 'handleService', 'stop'), 'disabled': isReadonlyView }, _('Stop')),
+					E('button', { 'class': 'btn cbi-button-negative', 'type': 'button', 'data-sb-group': 'service', 'data-sb-write': '1', 'click': ui.createHandlerFn(this, 'handleService', 'stop'), 'disabled': isReadonlyView }, _('Stop')),
 					' ',
-					E('button', { 'class': 'btn cbi-button-action', 'type': 'button', 'click': ui.createHandlerFn(this, 'handleService', 'restart'), 'disabled': isReadonlyView }, _('Restart')),
+					E('button', { 'class': 'btn cbi-button-action', 'type': 'button', 'data-sb-group': 'service', 'data-sb-write': '1', 'click': ui.createHandlerFn(this, 'handleService', 'restart'), 'disabled': isReadonlyView }, _('Restart')),
 					' ',
-					E('button', { 'class': 'btn cbi-button-action', 'type': 'button', 'click': ui.createHandlerFn(this, 'refreshStatus') }, _('Refresh'))
+					E('button', { 'class': 'btn cbi-button-action', 'type': 'button', 'data-sb-group': 'service', 'click': ui.createHandlerFn(this, 'handleRefresh') }, _('Refresh'))
 				])
 			]),
 			E('div', { 'class': 'cbi-section' }, [
@@ -274,15 +326,15 @@ return view.extend({
 					'style': 'width:100%; min-height:34em; font-family:monospace; white-space:pre',
 					'wrap': 'off',
 					'disabled': isReadonlyView
-				}, cfg.content || ''),
+				}, this.savedContent),
 				E('div', { 'class': 'cbi-page-actions' }, [
-					E('button', { 'class': 'btn cbi-button-neutral', 'type': 'button', 'click': ui.createHandlerFn(this, 'handleReloadConfig') }, _('Reload')),
+					E('button', { 'class': 'btn cbi-button-neutral', 'type': 'button', 'data-sb-group': 'config', 'click': ui.createHandlerFn(this, 'handleReloadConfig') }, _('Reload')),
 					' ',
-					E('button', { 'class': 'btn cbi-button-action', 'type': 'button', 'click': ui.createHandlerFn(this, 'handleValidate') }, _('Validate')),
+					E('button', { 'class': 'btn cbi-button-action', 'type': 'button', 'data-sb-group': 'config', 'click': ui.createHandlerFn(this, 'handleValidate') }, _('Validate')),
 					' ',
-					E('button', { 'class': 'btn cbi-button-save', 'type': 'button', 'click': ui.createHandlerFn(this, 'handleConfigSave', false), 'disabled': isReadonlyView }, _('Save')),
+					E('button', { 'class': 'btn cbi-button-save', 'type': 'button', 'data-sb-group': 'config', 'data-sb-write': '1', 'click': ui.createHandlerFn(this, 'handleConfigSave', false), 'disabled': isReadonlyView }, _('Save')),
 					' ',
-					E('button', { 'class': 'btn cbi-button-apply', 'type': 'button', 'click': ui.createHandlerFn(this, 'handleConfigSave', true), 'disabled': isReadonlyView }, _('Save & Restart'))
+					E('button', { 'class': 'btn cbi-button-apply', 'type': 'button', 'data-sb-group': 'config', 'data-sb-write': '1', 'click': ui.createHandlerFn(this, 'handleConfigSave', true), 'disabled': isReadonlyView }, _('Save & Restart'))
 				]),
 				E('pre', {
 					'id': 'sb-config-result',

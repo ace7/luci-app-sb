@@ -1,6 +1,7 @@
 #!/bin/sh
 
 uci -q get sing-box.main >/dev/null || {
+	touch /etc/config/sing-box
 	uci set sing-box.main='sing-box'
 	uci set sing-box.main.enabled='0'
 	uci set sing-box.main.conffile='/etc/sing-box/config.json'

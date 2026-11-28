@@ -1,11 +1,23 @@
 'use strict';
 
-import { access, popen, readfile, unlink, writefile } from 'fs';
+import {
+	access, basename, chmod, dirname, error as fsError,
+	glob, lsdir, open, popen, readfile, rename, stat, unlink
+} from 'fs';
+import { connect } from 'ubus';
 import { cursor } from 'uci';
 
 const SERVICE = 'sing-box';
+const SINGBOX_BIN = '/usr/bin/sing-box';
 const DEFAULT_CONFIG = '/etc/sing-box/config.json';
 const DEFAULT_WORKDIR = '/usr/share/sing-box';
+const DEFAULT_PROXY = 'http://127.0.0.1:7890';
+const FILE_MODE_0600 = 0x180; // octal 0600
+const MAX_BACKUPS = 10;
+
+let tempSeq = 0;
+let cachedVersion = null;
+let cachedVersionKey = null;
 
 function shellquote(s) {
 	return `'${replace('' + s, "'", "'\\''")}'`;
@@ -41,14 +53,131 @@ function sbConfig() {
 	return { path, workdir, enabled };
 }
 
+function writeSecureFile(path, content) {
+	let data = content != null ? ('' + content) : '';
+	let expected = length(data);
+	let fd = open(path, 'wx', FILE_MODE_0600);
+
+	if (!fd) {
+		let err = fsError();
+		return {
+			ok: false,
+			exists: !!access(path) || !!(err && match(err, /exist/i)),
+			error: err || 'Failed to create file.'
+		};
+	}
+
+	let written = expected > 0 ? fd.write(data) : 0;
+	let closed = fd.close();
+
+	if (written != expected || !closed) {
+		let err = fsError();
+		unlink(path);
+		return { ok: false, exists: false, error: err || 'Failed to write file.' };
+	}
+
+	chmod(path, FILE_MODE_0600);
+	return { ok: true, path };
+}
+
+function writeSecureTemp(dir, prefix, suffix, content) {
+	for (let i = 0; i < 16; i++) {
+		tempSeq++;
+		let now = clock();
+		let path = sprintf('%s/%s-%d-%d-%d%s', dir, prefix, now[0], now[1], tempSeq, suffix || '');
+		let res = writeSecureFile(path, content);
+
+		if (res.ok)
+			return res;
+
+		if (!res.exists)
+			return res;
+	}
+
+	return { ok: false, error: 'Failed to allocate temporary file.' };
+}
+
+function createBackup(cfgPath) {
+	if (!access(cfgPath))
+		return { ok: true, path: null };
+
+	let oldContent = readfile(cfgPath);
+	if (oldContent == null)
+		return { ok: false, error: fsError() || 'Failed to read existing configuration for backup.' };
+
+	let stamp = sprintf('%d', time());
+
+	for (let i = 0; i < 16; i++) {
+		let suffix = i == 0 ? stamp : sprintf('%s-%d', stamp, i);
+		let bakPath = cfgPath + '.bak-luci-sb-' + suffix;
+		let res = writeSecureFile(bakPath, oldContent);
+
+		if (res.ok)
+			return res;
+
+		if (!res.exists)
+			return res;
+	}
+
+	return { ok: false, error: 'Failed to create backup file.' };
+}
+
+function pruneBackups(cfgPath, maxKeep) {
+	let dir = dirname(cfgPath);
+	let prefix = basename(cfgPath) + '.bak-luci-sb-';
+	let entries = lsdir(dir);
+
+	if (!entries)
+		return;
+
+	let backups = [];
+
+	for (let name in entries) {
+		if (index(name, prefix) != 0)
+			continue;
+
+		let full = dir + '/' + name;
+		let info = stat(full);
+
+		push(backups, {
+			path: full,
+			mtime: info ? info.mtime : 0,
+			name
+		});
+	}
+
+	if (length(backups) <= maxKeep)
+		return;
+
+	sort(backups, function(a, b) {
+		if (a.mtime != b.mtime)
+			return a.mtime - b.mtime;
+		if (a.name < b.name)
+			return -1;
+		if (a.name > b.name)
+			return 1;
+		return 0;
+	});
+
+	let removeCount = length(backups) - maxKeep;
+	for (let i = 0; i < removeCount; i++)
+		unlink(backups[i].path);
+}
+
 function validateContent(content) {
 	let cfg = sbConfig();
-	let tmp = sprintf('/tmp/luci-app-sb-%d.json', time());
+	let tmp = writeSecureTemp('/tmp', 'luci-app-sb', '.json', content || '');
 
-	writefile(tmp, content || '');
+	if (!tmp.ok) {
+		return {
+			valid: false,
+			code: 1,
+			message: tmp.error
+		};
+	}
 
-	let res = command('/usr/bin/sing-box check -c ' + shellquote(tmp) + ' -D ' + shellquote(cfg.workdir));
-	unlink(tmp);
+	let res = command(SINGBOX_BIN + ' check -c ' + shellquote(tmp.path) + ' -D ' + shellquote(cfg.workdir));
+	unlink(tmp.path);
 
 	return {
 		valid: res.ok,
@@ -57,19 +186,75 @@ function validateContent(content) {
 	};
 }
 
-function status() {
-	let cfg = sbConfig();
+function singboxVersion() {
+	let info = stat(SINGBOX_BIN);
+	let key = info ? sprintf('%d:%d', info.mtime, info.size) : '';
+
+	if (cachedVersion != null && cachedVersionKey == key)
+		return cachedVersion;
+
+	let res = command(SINGBOX_BIN + ' version | sed -n "1p"');
+	cachedVersion = res.ok ? res.output : '';
+	cachedVersionKey = key;
+
+	return cachedVersion;
+}
+
+function serviceRuntime() {
+	let conn = connect();
+
+	if (conn) {
+		let list = conn.call('service', 'list', { name: SERVICE });
+		conn.disconnect();
+
+		if (list != null) {
+			let instances = list[SERVICE]?.instances;
+			let pids = [];
+			let running = false;
+
+			if (instances) {
+				for (let name, inst in instances) {
+					if (inst?.running) {
+						running = true;
+						if (inst.pid)
+							push(pids, '' + inst.pid);
+					}
+				}
+			}
+
+			return {
+				running,
+				status: running ? 'running' : 'inactive',
+				pid: join(' ', pids)
+			};
+		}
+	}
+
 	let initStatus = command('/etc/init.d/' + SERVICE + ' status');
-	let initEnabled = command('/etc/init.d/' + SERVICE + ' enabled');
 	let pid = command('pidof ' + SERVICE);
-	let version = command('/usr/bin/sing-box version | sed -n "1p"');
 
 	return {
 		running: initStatus.ok,
-		enabled: initEnabled.ok || cfg.enabled,
 		status: initStatus.output || (initStatus.ok ? 'running' : 'stopped'),
-		pid: pid.output,
-		version: version.output,
+		pid: pid.output
+	};
+}
+
+function isInitEnabled() {
+	let links = glob('/etc/rc.d/S[0-9][0-9]' + SERVICE);
+	return length(links) > 0;
+}
+
+function status() {
+	let cfg = sbConfig();
+	let runtime = serviceRuntime();
+
+	return {
+		running: runtime.running,
+		enabled: isInitEnabled() && cfg.enabled,
+		status: runtime.status,
+		pid: runtime.pid,
+		version: singboxVersion(),
 		config_path: cfg.path,
 		workdir: cfg.workdir,
 		timestamp: time()
@@ -82,16 +267,54 @@ function serviceAction(action) {
 		return command('uci set sing-box.main.enabled=1 && uci commit sing-box && /etc/init.d/sing-box enable && /etc/init.d/sing-box start');
 
 	case 'stop':
-		return command('/etc/init.d/sing-box stop; uci set sing-box.main.enabled=0; uci commit sing-box; /etc/init.d/sing-box disable');
+		return command('/etc/init.d/sing-box stop && uci set sing-box.main.enabled=0 && uci commit sing-box && /etc/init.d/sing-box disable');
 
 	case 'restart':
 		return command('uci set sing-box.main.enabled=1 && uci commit sing-box && /etc/init.d/sing-box enable && /etc/init.d/sing-box restart');
-
-	case 'reload':
-		return command('/etc/init.d/sing-box reload');
 	}
 
 	return { ok: false, code: 2, output: 'Invalid service action.' };
+}
+
+function detectProxyUrl(cfgPath) {
+	let raw = readfile(cfgPath);
+
+	if (!raw)
+		return DEFAULT_PROXY;
+
+	let parsed = null;
+	try {
+		parsed = json(raw);
+	} catch (e) {
+		return DEFAULT_PROXY;
+	}
+
+	let inbounds = parsed?.inbounds;
+	if (type(inbounds) != 'array')
+		return DEFAULT_PROXY;
+
+	for (let ib in inbounds) {
+		if (type(ib) != 'object')
+			continue;
+		if (!(ib.type in [ 'mixed', 'http' ]))
+			continue;
+		if (!ib.listen_port)
+			continue;
+
+		let host = ib.listen || '127.0.0.1';
+		if (host == '0.0.0.0' || host == '::' || host == '::0')
+			host = '127.0.0.1';
+		else if (index(host, ':') >= 0 && index(host, '[') != 0)
+			host = '[' + host + ']';
+
+		let auth = '';
+		if (type(ib.users) == 'array' && length(ib.users) > 0 && ib.users[0]?.username)
+			auth = ib.users[0].username + ':' + (ib.users[0].password || '') + '@';
+
+		return sprintf('http://%s%s:%d', auth, host, +ib.listen_port);
+	}
+
+	return DEFAULT_PROXY;
 }
 
 function speedTarget(name) {
@@ -122,45 +345,60 @@ function speedTarget(name) {
 }
 
 function parseCurlMetrics(text) {
-	let result = {};
+	let metrics = {};
+	let errors = [];
 
 	for (let line in split(text || '', '\n')) {
-		let m = match(line, /^([a-z_]+)=(.*)$/);
+		let m = match(line, /^(http_code|time_total|remote_ip)=(.*)$/);
 
 		if (m)
-			result[m[1]] = m[2];
+			metrics[m[1]] = m[2];
+		else if (trimText(line) != '')
+			push(errors, line);
 	}
 
-	return result;
+	return {
+		metrics,
+		errorText: join('\n', errors)
+	};
 }
 
 function speedtest(name) {
 	let target = speedTarget(name);
 
 	if (!target)
-		return { ok: false, code: 2, message: 'Invalid speed test target.' };
+		return { ok: false, code: 2, output: 'Invalid speed test target.' };
 
+	let cfg = sbConfig();
 	let args = [
 		'-L',
 		'-o', '/dev/null',
 		'-sS',
-		'-w', 'http_code=%{http_code}\ntime_total=%{time_total}\nremote_ip=%{remote_ip}\n',
+		'-w', '\nhttp_code=%{http_code}\ntime_total=%{time_total}\nremote_ip=%{remote_ip}\n',
 		'--connect-timeout', '5',
 		'--max-time', '15'
 	];
 
 	if (target.proxy)
-		push(args, '-x', 'http://127.0.0.1:7890');
+		push(args, '-x', detectProxyUrl(cfg.path));
 
 	push(args, target.url);
 
 	let cmd = '/usr/bin/curl ' + join(' ', map(args, shellquote));
 	let res = command(cmd);
-	let metrics = parseCurlMetrics(res.output);
+	let parsed = parseCurlMetrics(res.output);
+	let metrics = parsed.metrics;
 	let seconds = +metrics.time_total || 0;
+	let httpCode = +metrics.http_code || 0;
+	let httpOk = httpCode >= 200 && httpCode < 400;
+	let ok = res.ok && httpOk && seconds > 0;
+	let output = parsed.errorText;
+
+	if (!ok && !output)
+		output = httpCode ? sprintf('Unexpected HTTP status %d', httpCode) : (res.output || 'Speed test failed.');
 
 	return {
-		ok: res.ok && seconds > 0,
+		ok,
 		code: res.code,
 		target: name,
 		title: target.name,
@@ -170,7 +408,7 @@ function speedtest(name) {
 		time_total: metrics.time_total || '',
 		latency_ms: seconds ? sprintf('%.0f', seconds * 1000) : '',
 		remote_ip: metrics.remote_ip || '',
-		output: res.output
+		output
 	};
 }
 
@@ -206,16 +444,26 @@ const methods = {
 			if (!validation.valid)
 				return { ok: false, validation };
 
-			if (access(cfg.path)) {
-				let stamp = sprintf('%d', time());
-				command('cp -a ' + shellquote(cfg.path) + ' ' + shellquote(cfg.path + '.bak-luci-sb-' + stamp));
+			let backup = createBackup(cfg.path);
+			if (!backup.ok)
+				return { ok: false, error: 'Backup failed: ' + backup.error, validation };
+
+			let tmp = writeSecureTemp(dirname(cfg.path), '.' + basename(cfg.path) + '.tmp', '', content);
+			if (!tmp.ok)
+				return { ok: false, error: 'Write failed: ' + tmp.error, validation };
+
+			if (!rename(tmp.path, cfg.path)) {
+				let err = fsError();
+				unlink(tmp.path);
+				return { ok: false, error: 'Replace failed: ' + (err || 'rename error'), validation };
 			}
 
-			writefile(cfg.path, content);
+			pruneBackups(cfg.path, MAX_BACKUPS);
 
 			return {
 				ok: true,
 				path: cfg.path,
+				backup: backup.path,
 				validation
 			};
 		}
@@ -234,7 +482,7 @@ const methods = {
 			let result = serviceAction(action);
 
 			if (action in [ 'start', 'stop', 'restart' ])
-				command('sleep 1');
+				sleep(1000);
 
 			result.status = status();
 			return result;
